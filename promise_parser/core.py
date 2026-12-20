@@ -20,7 +20,9 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
+
+from .holidays import CALENDAR_MAX_YEAR, CALENDAR_MIN_YEAR, holiday_name
 
 MAX_INPUT_CHARS = 10_000
 MIN_YEAR, MAX_YEAR = 1970, 2100
@@ -58,6 +60,7 @@ DST_FOLD = "DST_FOLD"
 VAGUE_EXPRESSION = "VAGUE_EXPRESSION"
 RECURRING_UNSUPPORTED = "RECURRING_UNSUPPORTED"
 MONTH_END_CLAMP = "MONTH_END_CLAMP"
+INTERVAL_EXPRESSION = "INTERVAL_EXPRESSION"
 
 
 @dataclass
@@ -126,7 +129,9 @@ TZ_ABBREV_MULTI = {
     "bst": [("British Summer Time", 1.0), ("Bangladesh Standard Time", 6.0)],
     "ast": [("Atlantic Standard Time", -4.0), ("Arabia Standard Time", 3.0)],
 }
-FILLER = {"at", "on", "the", "of", "a", "an", ",", "."}
+FILLER = {"at", "on", "the", "of", "a", "an", ",", ".", "の"}
+# Lower-cased IANA name -> canonical name (input is lower-cased first).
+_IANA = {name.lower(): name for name in available_timezones()}
 
 
 def _iso(dt: datetime) -> str:
@@ -143,12 +148,16 @@ class _Fail(Exception):
 
 
 def parse(text, reference: datetime, tz: str = "Asia/Tokyo",
-          policies: dict | None = None) -> Result:
+          policies: dict | None = None, calendar: str | None = None,
+          holidays=None) -> Result:
     """Parse one deadline phrase.  Never raises for bad *input text*.
 
     ``reference`` must be timezone-aware (it is the caller's "now" or the
     meeting time).  ``policies`` may resolve specific ambiguities; every
     policy actually applied is recorded in ``result.assumptions``.
+    ``calendar`` is "JP", "US" or None (weekends only) for business-day
+    arithmetic; ``holidays`` is an optional iterable of extra ISO dates
+    (or ``date`` objects) treated as non-business days.
     """
     policies = dict(policies or {})
     if not isinstance(text, str):
@@ -163,6 +172,19 @@ def parse(text, reference: datetime, tz: str = "Asia/Tokyo",
             speaker_zone = ZoneInfo(tz)
         except (ZoneInfoNotFoundError, ValueError, KeyError):
             raise _Fail("unsupported", UNKNOWN_TOKEN, f"unknown timezone: {tz!r}")
+        cal = str(calendar).upper() if calendar else None
+        if cal in (None, "NONE"):
+            cal = None
+        elif cal not in ("JP", "US"):
+            raise _Fail("unsupported", UNKNOWN_TOKEN,
+                        f"unknown holiday calendar: {calendar!r} (use JP, US or none)")
+        extra = set()
+        for h in holidays or ():
+            try:
+                extra.add(h if isinstance(h, date) else date.fromisoformat(str(h)))
+            except ValueError:
+                raise _Fail("invalid", INVALID_DATE, f"bad holiday date: {h!r}")
+        result._calendar, result._extra_holidays = cal, extra
         _parse_into(result, text, reference, speaker_zone, policies)
     except _Fail as fail:
         result.status = fail.status
@@ -186,7 +208,7 @@ def _parse_into(r: Result, text: str, reference: datetime,
         raise _Fail("invalid", CONTROL_CHARACTERS, "input contains control characters")
     norm = unicodedata.normalize("NFKC", text).strip().lower()
     norm = re.sub(r"\s+", " ", norm)
-    if not norm or not re.search(r"[a-z0-9]", norm):
+    if not norm or not re.search(r"[^\W_]", norm, re.UNICODE):
         raise _Fail("invalid", EMPTY_INPUT, "input is empty or punctuation only")
     r.trace.append(f"normalised: {norm!r}")
     ref_local = reference.astimezone(speaker_zone)
@@ -202,6 +224,10 @@ def _parse_into(r: Result, text: str, reference: datetime,
         return
 
     work = " " + norm + " "
+    m = re.search(r"\s*(までに|まで)\s*$", work)
+    if m:
+        r.trace.append("deadline modifier: まで")
+        work = work[:m.start()] + " "
 
     # ---- deadline modifier -------------------------------------------------
     m = re.match(r"\s*(by|before|due|no later than|until)\s+", work)
@@ -219,8 +245,11 @@ def _parse_into(r: Result, text: str, reference: datetime,
     m = re.search(r"\b([a-z]+/[a-z_]+(?:/[a-z_]+)?)\b", work)
     if m:
         try:
-            zone = ZoneInfo(m.group(1).title().replace("Utc", "UTC"))
-            zone_label = m.group(1)
+            canonical = _IANA.get(m.group(1))
+            if canonical is None:
+                raise ZoneInfoNotFoundError(m.group(1))
+            zone = ZoneInfo(canonical)
+            zone_label = canonical
             explicit_zone = True
             r.trace.append(f"iana timezone: {m.group(1)}")
             work = work[:m.start()] + " " + work[m.end():]
@@ -285,7 +314,46 @@ def _parse_into(r: Result, text: str, reference: datetime,
 
     # ---- time of day ---------------------------------------------------------
     tod, tod_ambiguous = None, None  # time | (am_time, pm_time)
-    m = re.search(r"\b(noon|midday)\b", work)
+    if re.search(r"正午", work):
+        tod = time(12, 0)
+        work = re.sub(r"正午", " ", work)
+        r.trace.append("time: 正午 (noon)")
+    m = re.search(r"(午前|午後)?\s*(\d{1,2})時(?:\s*(\d{1,2})分)?(?:\s*(\d{1,2})秒)?", work) \
+        if tod is None else None
+    if m:
+        marker, hour = m.group(1), int(m.group(2))
+        minute, second = int(m.group(3) or 0), int(m.group(4) or 0)
+        _check_minute_second(minute, second)
+        work = work[:m.start()] + " " + work[m.end():]
+        if hour == 24 and minute == 0 and second == 0 and not marker:
+            r.warnings.append("24時 read as 00:00 of the following day")
+            r.assumptions.append("24時 = next-day 00:00")
+            _finish(r, work, ref_local, zone, zone_label, time(0, 0), None,
+                    eod, abbrev, explicit_offset, policies, day_shift=1)
+            return
+        if marker:
+            if not 0 <= hour <= 12 or (marker == "午後" and hour == 0):
+                raise _Fail("invalid", INVALID_TIME,
+                            f"{marker}{hour}時 is not a 12-hour time")
+            hour24 = hour % 12 + (12 if marker == "午後" else 0)
+            tod = time(hour24, minute, second)
+            r.trace.append(f"time: {marker}{hour}時 = {tod.isoformat()}")
+        elif hour > 24:
+            raise _Fail("invalid", INVALID_TIME,
+                        f"{hour}時 is refused (late-night notation is out of scope)")
+        elif 1 <= hour <= 12:
+            if policies.get("ampm") in ("am", "pm"):
+                tod = time(hour % 12 + (12 if policies["ampm"] == "pm" else 0),
+                           minute, second)
+                r.assumptions.append(f"policy ampm={policies['ampm']} applied to {hour}時")
+            else:
+                tod_ambiguous = (time(hour % 12, minute, second),
+                                 time(hour % 12 + 12, minute, second))
+            r.trace.append(f"time {hour}時 has no 午前/午後 marker")
+        else:
+            tod = time(hour, minute, second)
+            r.trace.append(f"time: {tod.isoformat()} (24-hour)")
+    m = re.search(r"\b(noon|midday)\b", work) if tod is None else None
     if m:
         tod = time(12, 0)
         work = work[:m.start()] + " " + work[m.end():]
@@ -376,6 +444,23 @@ def _finish(r, work, ref_local, zone, zone_label, tod, tod_ambiguous,
             raise _Fail("invalid", INVALID_TIME,
                         "elapsed duration combined with a time of day is contradictory")
         r.status, r.utc = "resolved", _iso(instant)
+        return
+
+    if getattr(r, "_interval", None) is not None:
+        label, start_d, end_d = r._interval
+        del r._interval
+        if tod is not None or tod_ambiguous is not None or eod:
+            raise _Fail("invalid", INVALID_TIME,
+                        "an interval expression combined with a time of day "
+                        "is contradictory")
+        start = datetime.combine(start_d, time(0, 0), tzinfo=zone)
+        end = datetime.combine(end_d, time(0, 0), tzinfo=zone)
+        r.interval = [_iso(start), _iso(end)]
+        r.candidates.append(Candidate(f"{label} ({zone_label})",
+                                      interval=r.interval))
+        r.reasons.append(INTERVAL_EXPRESSION)
+        r.status = "ambiguous"
+        r.trace.append("interval expression: a span, not an instant")
         return
 
     if eod and tod is None and tod_ambiguous is None:
@@ -545,6 +630,150 @@ def _parse_date(r, work: str, ref_local: datetime, policies):
             raise _Fail("invalid", WEEKDAY_MISMATCH,
                         f"{d.isoformat()} is a {d.strftime('%A')}, not the stated weekday")
 
+
+    # ---- Japanese phrases --------------------------------------------------
+    # Interval expressions: a span, never an instant.
+    m = re.search(r"(今週中|来週中|今月中|来月中|今日中|明日中)", work)
+    if m:
+        leftover(work[:m.start()] + " " + work[m.end():])
+        monday = today - timedelta(days=today.weekday())
+        first = date(today.year, today.month, 1)
+        next_first = date(today.year + (today.month == 12), today.month % 12 + 1, 1)
+        spans = {
+            "今週中": (today, monday + timedelta(days=7)),
+            "来週中": (monday + timedelta(days=7), monday + timedelta(days=14)),
+            "今月中": (today, next_first),
+            "来月中": (next_first,
+                       date(next_first.year + (next_first.month == 12),
+                            next_first.month % 12 + 1, 1)),
+            "今日中": (today, today + timedelta(days=1)),
+            "明日中": (today + timedelta(days=1), today + timedelta(days=2)),
+        }
+        start_d, end_d = spans[m.group(1)]
+        r._interval = (f"{m.group(1)} = [{start_d.isoformat()}, {end_d.isoformat()})",
+                       start_d, end_d)
+        r.trace.append(f"interval: {m.group(1)}")
+        return [(m.group(1), start_d)], [], False
+
+    # Japanese relative durations: 3営業日後 / 営業日3日後 / 3日後 / 2週間後 ...
+    m = re.search(r"(?:(\d+)\s*営業日後|営業日\s*(\d+)\s*日後)", work)
+    if m:
+        n = int(m.group(1) or m.group(2))
+        leftover(work[:m.start()] + " " + work[m.end():])
+        if n > MAX_RELATIVE:
+            raise _Fail("invalid", OUT_OF_RANGE, f"relative amount {n} is out of range")
+        d = _add_business_days(r, today, n)
+        return [(f"{n}営業日後 = {d.isoformat()}", d)], [], True
+    m = re.search(r"(\d+)\s*(時間後|分後|日後|週間後|か月後|ヶ月後|ヵ月後|年後)", work)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        leftover(work[:m.start()] + " " + work[m.end():])
+        if n > MAX_RELATIVE:
+            raise _Fail("invalid", OUT_OF_RANGE, f"relative amount {n} is out of range")
+        if unit in ("時間後", "分後"):
+            delta = timedelta(hours=n) if unit == "時間後" else timedelta(minutes=n)
+            r._elapsed = ref_local.astimezone(timezone.utc) + delta
+            r.assumptions.append(f"'{n}{unit}' is elapsed time, not wall-clock")
+            return [(f"{n}{unit}", today)], [], False
+        if unit == "日後":
+            d = today + timedelta(days=n)
+        elif unit == "週間後":
+            d = today + timedelta(weeks=n)
+        elif unit == "年後":
+            d = _add_months(r, today, 12 * n)
+        else:
+            d = _add_months(r, today, n)
+        r.assumptions.append(f"'{n}{unit}' is calendar (wall-clock) arithmetic in {r.tz}")
+        return [(f"{n}{unit} = {d.isoformat()}", d)], [], True
+
+    # Japanese absolute dates: 2026年12月20日 / 12月20日 (year omitted)
+    m = re.search(r"(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日", work)
+    if m:
+        leftover(work[:m.start()] + " " + work[m.end():])
+        d = _checked_date(r, int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        check_weekday(d)
+        return [(d.isoformat(), d)], [], False
+    m = re.search(r"(\d{1,2})月\s*(\d{1,2})日", work)
+    if m:
+        leftover(work[:m.start()] + " " + work[m.end():])
+        month, day = int(m.group(1)), int(m.group(2))
+        cands = []
+        for y in (today.year, today.year + 1):
+            try:
+                cands.append((f"{y}-{month:02d}-{day:02d} (year omitted)",
+                              date(y, month, day)))
+            except ValueError:
+                pass
+        if not cands:
+            raise _Fail("invalid", INVALID_DATE, f"{month}月{day}日 never occurs")
+        if policies.get("year_omitted") in ("this_year", "next_year"):
+            pick = cands[0] if policies["year_omitted"] == "this_year" else cands[-1]
+            r.assumptions.append(f"policy year_omitted={policies['year_omitted']} applied")
+            return [pick], [], False
+        return cands, [YEAR_OMITTED], False
+
+    # 今日 / 明日 / 明後日 / 昨日
+    m = re.search(r"(一昨日|明後日|今日|明日|昨日)", work)
+    if m:
+        leftover(work[:m.start()] + " " + work[m.end():])
+        offset = {"一昨日": -2, "昨日": -1, "今日": 0, "明日": 1, "明後日": 2}[m.group(1)]
+        d = today + timedelta(days=offset)
+        r.trace.append(f"{m.group(1)} = {d.isoformat()} in {r.tz}")
+        return [(f"{m.group(1)} {d.isoformat()}", d)], [], False
+
+    # 月末 / 来月末 / 年末
+    m = re.search(r"(来月末|月末|年末)", work)
+    if m:
+        leftover(work[:m.start()] + " " + work[m.end():])
+        if m.group(1) == "年末":
+            d = date(today.year, 12, 31)
+        else:
+            base = today
+            if m.group(1) == "来月末":
+                base = date(today.year + (today.month == 12), today.month % 12 + 1, 1)
+            nxt = date(base.year + (base.month == 12), base.month % 12 + 1, 1)
+            d = nxt - timedelta(days=1)
+        r.trace.append(f"{m.group(1)} = {d.isoformat()}")
+        return [(f"{m.group(1)} {d.isoformat()}", d)], [], False
+
+    # Week + weekday, Japanese or mixed: 来週金曜 / 今週金曜日 / 来週 Friday
+    jp_weekday = {"月": 0, "火": 1, "水": 2, "木": 3, "金": 4, "土": 5, "日": 6}
+    m = re.search(r"(再来週|来週|今週|先週)?\s*([月火水木金土日])曜日?", work)
+    mixed = None
+    if not m:
+        mixed = re.search(r"(再来週|来週|今週|先週)\s*(" +
+                          "|".join(sorted(WEEKDAYS, key=len, reverse=True)) + r")\b", work)
+        m = mixed
+    if m:
+        leftover(work[:m.start()] + " " + work[m.end():])
+        qualifier = m.group(1)
+        weekday = WEEKDAYS[m.group(2)] if mixed else jp_weekday[m.group(2)]
+        monday = today - timedelta(days=today.weekday())
+        this_week = monday + timedelta(days=weekday)
+        label = m.group(0).strip()
+        if qualifier in ("来週", "再来週", "先週"):
+            weeks = {"先週": -1, "来週": 1, "再来週": 2}[qualifier]
+            d = this_week + timedelta(weeks=weeks)
+            r.assumptions.append("week runs Monday-Sunday; 来週 = the following "
+                                 "calendar week, not 'the next occurrence'")
+            return [(f"{label} = {d.isoformat()}", d)], [], False
+        if qualifier == "今週":
+            if this_week < today:
+                return [(f"{label} = {this_week.isoformat()} (already past)", this_week),
+                        (f"{label} = {(this_week + timedelta(days=7)).isoformat()} "
+                         "(next week)", this_week + timedelta(days=7))], \
+                    [THIS_WEEKDAY_PAST], False
+            r.assumptions.append("week runs Monday-Sunday for 今週")
+            return [(f"{label} = {this_week.isoformat()}", this_week)], [], False
+        cands = []
+        if this_week >= today:
+            cands.append((f"{label} = {this_week.isoformat()} (this week)", this_week))
+        cands.append((f"{label} = {(this_week + timedelta(days=7)).isoformat()} "
+                      "(next week)", this_week + timedelta(days=7)))
+        if len(cands) == 1:
+            return cands, [], False
+        return cands, [WEEKDAY_AMBIGUOUS], False
+
     # Relative duration: "in 3 days" / "in 48 hours" / "in 3 business days"
     m = re.search(r"\bin\s+(-?\d+)\s+(business\s+days?|minutes?|hours?|days?|weeks?|months?|years?)\b", work)
     if m:
@@ -560,14 +789,7 @@ def _parse_date(r, work: str, ref_local: datetime, policies):
             r.assumptions.append(f"'in {n} {unit}' is elapsed time, not wall-clock")
             return [(f"in {n} {unit}", today)], [], False
         if unit.startswith("business"):
-            d, remaining = today, n
-            while remaining > 0:
-                d += timedelta(days=1)
-                if d.weekday() < 5:
-                    remaining -= 1
-            r.assumptions.append(
-                "business days skip Saturday/Sunday only; no holiday calendar applied, "
-                "counting starts the day after the reference date")
+            d = _add_business_days(r, today, n)
             return [(f"in {n} business days = {d.isoformat()}", d)], [], True
         if unit.startswith("day"):
             d = today + timedelta(days=n)
@@ -655,11 +877,15 @@ def _parse_date(r, work: str, ref_local: datetime, policies):
         return [(f"{m.group(1)} {d.isoformat()}", d)], [], False
 
     # end of month / year
-    m = re.search(r"\bend of (month|year)\b", work)
+    m = re.search(r"\bend of (month|quarter|year)\b", work)
     if m:
         leftover(work[:m.start()] + " " + work[m.end():])
         if m.group(1) == "year":
             d = date(today.year, 12, 31)
+        elif m.group(1) == "quarter":
+            q_end_month = (today.month - 1) // 3 * 3 + 3
+            nxt = date(today.year + (q_end_month == 12), q_end_month % 12 + 1, 1)
+            d = nxt - timedelta(days=1)
         else:
             nxt = date(today.year + (today.month == 12), today.month % 12 + 1, 1)
             d = nxt - timedelta(days=1)
@@ -732,3 +958,50 @@ def _add_months(r, d: date, months: int) -> date:
             f"{year}-{month:02d}-{last_day:02d} (target month is shorter)")
         return date(year, month, last_day)
     return date(year, month, d.day)
+
+
+def _add_business_days(r, today: date, n: int) -> date:
+    """Add n business days; counting starts the day after ``today``.
+
+    Weekends are always skipped.  A JP/US calendar (and any caller-supplied
+    extra holidays) is skipped only when explicitly selected -- the choice
+    is recorded in the assumptions either way, so 'no calendar' is never
+    a silent default.
+    """
+    calendar = getattr(r, "_calendar", None)
+    extra = getattr(r, "_extra_holidays", set())
+    if calendar:
+        r.assumptions.append(
+            f"business days use the {calendar} holiday calendar "
+            f"(statutory rules, {CALENDAR_MIN_YEAR}-{CALENDAR_MAX_YEAR}; "
+            "one-off closures not included), counting starts the day after "
+            "the reference date")
+    else:
+        r.assumptions.append(
+            "business days skip Saturday/Sunday only; no holiday calendar applied, "
+            "counting starts the day after the reference date")
+    if extra:
+        r.assumptions.append(
+            f"{len(extra)} caller-supplied holiday(s) also skipped")
+    if n == 0:
+        r.assumptions.append(
+            "0 business days = the reference date itself, even if it is a "
+            "weekend or holiday")
+        return today
+    d, remaining, skipped = today, n, []
+    while remaining > 0:
+        d += timedelta(days=1)
+        if calendar and not CALENDAR_MIN_YEAR <= d.year <= CALENDAR_MAX_YEAR:
+            raise _Fail("unsupported", YEAR_OUT_OF_RANGE,
+                        f"{calendar} holiday calendar covers "
+                        f"{CALENDAR_MIN_YEAR}-{CALENDAR_MAX_YEAR}; {d} is outside")
+        if d.weekday() >= 5:
+            continue
+        name = holiday_name(calendar, d) if calendar else None
+        if name or d in extra:
+            skipped.append(f"{d.isoformat()} {name or 'caller-supplied holiday'}")
+            continue
+        remaining -= 1
+    if skipped:
+        r.trace.append("skipped holiday(s): " + "; ".join(skipped))
+    return d

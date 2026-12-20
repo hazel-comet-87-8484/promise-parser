@@ -29,6 +29,12 @@ def main(argv=None) -> int:
                         metavar="KEY=VALUE",
                         help="resolve a named ambiguity, e.g. --policy eod=17:00 "
                              "--policy date_order=MDY --policy next_weekday=nearest")
+    parser.add_argument("--calendar", choices=["JP", "US", "none"],
+                        help="holiday calendar for business days "
+                             "(default: none, weekends only)")
+    parser.add_argument("--holiday", action="append", default=[],
+                        metavar="YYYY-MM-DD",
+                        help="extra non-business day (repeatable)")
     parser.add_argument("--json", action="store_true", help="emit JSON")
     args = parser.parse_args(argv)
 
@@ -58,7 +64,8 @@ def main(argv=None) -> int:
         key, value = item.split("=", 1)
         policies[key.strip()] = value.strip()
 
-    result = parse(args.phrase, reference, tz=args.tz, policies=policies)
+    result = parse(args.phrase, reference, tz=args.tz, policies=policies,
+                   calendar=args.calendar, holidays=args.holiday)
     if args.json:
         print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
     else:
