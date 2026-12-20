@@ -1,7 +1,8 @@
 # Design decisions (walkthrough)
 
-One module does the work: `promise_parser/core.py`; `cli.py` only
-formats results and maps status to exit codes.
+Two modules do the work: `promise_parser/core.py` (parsing and
+resolution) and `promise_parser/holidays.py` (JP/US statutory holiday
+rules); `cli.py` only formats results and maps status to exit codes.
 
 1. **Normalisation** — NFKC (full-width input works), 10,000-char cap,
    control characters rejected. Linear scans only; no backtracking regexes
@@ -22,3 +23,13 @@ formats results and maps status to exit codes.
 Why stdlib only: judges run the tests from a clean checkout; zero
 dependencies means the one test command cannot fail on installation.
 Why `unittest`: same reason — it ships with Python.
+
+6. **Holiday calendars are rules, not tables** — JP substitute/citizens'
+   holidays and US observed-day shifts fall out of the statutory rules;
+   the tests pin the full published 2026 lists so a rule error cannot
+   hide. Claimed range 2021-2030; outside it the parser refuses rather
+   than extrapolating law it has not verified.
+7. **Japanese week words differ from English** — 来週金曜 names a
+   calendar week, so it resolves; English `next Friday` does not, so it
+   is ambiguous. The parser follows each language's actual semantics
+   instead of forcing one model on both.
