@@ -318,7 +318,7 @@ def _parse_into(r: Result, text: str, reference: datetime,
         tod = time(12, 0)
         work = re.sub(r"正午", " ", work)
         r.trace.append("time: 正午 (noon)")
-    m = re.search(r"(午前|午後)?\s*(\d{1,2})時(?:\s*(\d{1,2})分)?(?:\s*(\d{1,2})秒)?", work) \
+    m = re.search(r"(午前|午後)?\s*(\d{1,2})時(?!間)(?:\s*(\d{1,2})分)?(?:\s*(\d{1,2})秒)?", work) \
         if tod is None else None
     if m:
         marker, hour = m.group(1), int(m.group(2))
